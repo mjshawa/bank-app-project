@@ -1,82 +1,200 @@
 import sqlite3
-import random
-from typing import Optional, List, Dict
 from datetime import datetime
+import random
 
-DB_NAME = 'bank_system.db'
+DB_NAME = 'smb_bank.db'
 
-def init_db():
-    """Initializes the database and creates the 'accounts' and 'transactions' tables."""
+def setup():
+    """Initializes the database and tables."""
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
-    
-    # 1. Accounts Table
+
+    # 1. Accounts Table (No change needed here)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS accounts (
             account_number TEXT PRIMARY KEY,
             first_name TEXT NOT NULL,
             second_name TEXT NOT NULL,
-            balance REAL NOT NULL
+            full_name TEXT NOT NULL,
+            balance REAL DEFAULT 0.00
         )
     ''')
     
-    # 2. Transactions Table
+    # 2. Transactions Table - CRITICAL UPDATE
+    # The 'operator_id' column is added to store the Agent ID (e.g., AGT100) 
+    # or NULL if the client initiated it.
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS transactions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             account_number TEXT NOT NULL,
-            type TEXT NOT NULL, -- 'Deposit', 'Withdrawal', 'Transfer_Out', 'Transfer_In'
+            type TEXT NOT NULL,
             amount REAL NOT NULL,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            related_account TEXT, -- Used for transfers
+            timestamp TEXT NOT NULL,
+            operator_id TEXT,  -- <-- NEW COLUMN: Stores Agent ID or NULL 
             FOREIGN KEY (account_number) REFERENCES accounts (account_number)
         )
     ''')
-    
+
     conn.commit()
     conn.close()
 
-def generate_unique_account_number() -> str:
+def _generate_account_number():
     """Generates a unique 10-digit account number."""
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
     while True:
-        new_acc_num = str(random.randint(1000000000, 9999999999))
-        cursor.execute("SELECT account_number FROM accounts WHERE account_number=?", (new_acc_num,))
+        # Simple 10-digit number generation
+        new_num = str(random.randint(1000000000, 9999999999))
+        conn = sqlite3.connect(DB_NAME)
+        cursor = conn.cursor()
+        cursor.execute("SELECT account_number FROM accounts WHERE account_number = ?", (new_num,))
         if cursor.fetchone() is None:
             conn.close()
-            return new_acc_num
+            return new_num
+        conn.close()
 
-def create_new_account(first_name: str, second_name: str, initial_deposit: float) -> Optional[str]:
-    """Creates a new account and logs the initial deposit as a transaction."""
-    account_number = generate_unique_account_number()
+def create_new_account(first_name, second_name, initial_deposit):
+    """Creates a new account and logs the initial deposit."""
+    acc_num = _generate_account_number()
+    full_name = f"{first_name} {second_name}"
+    
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
+    
     try:
-        # 1. Insert into accounts table
-        cursor.execute('''
-            INSERT INTO accounts (account_number, first_name, second_name, balance)
-            VALUES (?, ?, ?, ?)
-        ''', (account_number, first_name, second_name, initial_deposit))
+        # 1. Create the account
+        cursor.execute(
+            "INSERT INTO accounts (account_number, first_name, second_name, full_name, balance) VALUES (?, ?, ?, ?, ?)",
+            (acc_num, first_name, second_name, full_name, initial_deposit)
+        )
         
-        # 2. Log initial deposit transaction
-        _log_transaction(cursor, account_number, 'Deposit', initial_deposit, related_account="INITIAL")
+        # 2. Log the initial deposit (No operator_id needed here, assumed client/internal)
+        timestamp = datetime.now().isoformat()
+        cursor.execute(
+            "INSERT INTO transactions (account_number, type, amount, timestamp, operator_id) VALUES (?, ?, ?, ?, ?)",
+            (acc_num, 'Initial Deposit', initial_deposit, timestamp, None)
+        )
         
         conn.commit()
-        return account_number
-    except Exception as e:
-        print(f"Database Error: {e}")
+        return acc_num
+    except sqlite3.Error as e:
+        print(f"Database error during account creation: {e}")
         conn.rollback()
         return None
     finally:
         conn.close()
 
-def get_account_info(account_number: str) -> Optional[Dict]:
-    """Retrieves account holder name and balance."""
+# CRITICAL CHANGE: Added operator_id to the function signature
+def update_balance_and_log(account_number, amount, transaction_type, is_withdrawal=False, operator_id=None):
+    """Updates account balance and logs a transaction, optionally with an operator ID."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    
+    cursor.execute("SELECT balance FROM accounts WHERE account_number = ?", (account_number,))
+    result = cursor.fetchone()
+    
+    if result is None:
+        conn.close()
+        return False # Account not found
+        
+    current_balance = result[0]
+    
+    if is_withdrawal:
+        if current_balance < amount:
+            conn.close()
+            return "Insufficient Funds"
+        new_balance = current_balance - amount
+        log_amount = -amount # Store withdrawal as negative for history
+    else: # Deposit
+        new_balance = current_balance + amount
+        log_amount = amount
+
+    try:
+        # 1. Update the balance
+        cursor.execute(
+            "UPDATE accounts SET balance = ? WHERE account_number = ?",
+            (new_balance, account_number)
+        )
+        
+        # 2. Log the transaction - NOTE: Now includes operator_id
+        timestamp = datetime.now().isoformat()
+        cursor.execute(
+            "INSERT INTO transactions (account_number, type, amount, timestamp, operator_id) VALUES (?, ?, ?, ?, ?)",
+            (account_number, transaction_type, log_amount, timestamp, operator_id) # <-- operator_id is passed here
+        )
+        
+        conn.commit()
+        return True
+    except sqlite3.Error as e:
+        print(f"Database error during transaction: {e}")
+        conn.rollback()
+        return False
+    finally:
+        conn.close()
+
+def transfer_money(sender_acc, receiver_acc, amount):
+    """Handles money transfer between two accounts."""
+    if sender_acc == receiver_acc:
+        return "Cannot transfer to the same account."
+
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+
+    try:
+        # 1. Check sender balance
+        cursor.execute("SELECT balance FROM accounts WHERE account_number = ?", (sender_acc,))
+        sender_result = cursor.fetchone()
+        if not sender_result:
+            return "Sender account not found."
+        sender_balance = sender_result[0]
+        
+        if sender_balance < amount:
+            return "Insufficient Funds"
+
+        # 2. Check receiver existence
+        cursor.execute("SELECT account_number FROM accounts WHERE account_number = ?", (receiver_acc,))
+        if not cursor.fetchone():
+            return "Receiver account not found."
+        
+        timestamp = datetime.now().isoformat()
+
+        # 3. Debit Sender
+        new_sender_balance = sender_balance - amount
+        cursor.execute(
+            "UPDATE accounts SET balance = ? WHERE account_number = ?",
+            (new_sender_balance, sender_acc)
+        )
+        # Log Sender Debit (operator_id is None, assumed client-initiated)
+        cursor.execute(
+            "INSERT INTO transactions (account_number, type, amount, timestamp, operator_id) VALUES (?, ?, ?, ?, ?)",
+            (sender_acc, 'Transfer Out', -amount, timestamp, None) 
+        )
+
+        # 4. Credit Receiver
+        cursor.execute(
+            "UPDATE accounts SET balance = balance + ? WHERE account_number = ?",
+            (amount, receiver_acc)
+        )
+        # Log Receiver Credit (operator_id is None)
+        cursor.execute(
+            "INSERT INTO transactions (account_number, type, amount, timestamp, operator_id) VALUES (?, ?, ?, ?, ?)",
+            (receiver_acc, 'Transfer In', amount, timestamp, None)
+        )
+        
+        conn.commit()
+        return "Success"
+    
+    except sqlite3.Error as e:
+        print(f"Database error during transfer: {e}")
+        conn.rollback()
+        return "System error during transfer."
+    finally:
+        conn.close()
+
+def get_account_info(account_number):
+    """Retrieves account details."""
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT first_name, second_name, balance FROM accounts WHERE account_number=?", 
+        "SELECT account_number, full_name, balance FROM accounts WHERE account_number = ?", 
         (account_number,)
     )
     result = cursor.fetchone()
@@ -84,138 +202,47 @@ def get_account_info(account_number: str) -> Optional[Dict]:
     
     if result:
         return {
-            'first_name': result[0],
-            'second_name': result[1],
-            'full_name': f"{result[0]} {result[1]}",
+            'account_number': result[0],
+            'full_name': result[1],
             'balance': result[2]
         }
     return None
 
-def _log_transaction(cursor, account_number: str, type: str, amount: float, related_account: Optional[str] = None):
-    """Helper to log a transaction."""
-    cursor.execute('''
-        INSERT INTO transactions (account_number, type, amount, related_account)
-        VALUES (?, ?, ?, ?)
-    ''', (account_number, type, amount, related_account))
-
-def update_balance_and_log(account_number: str, amount: float, type: str, related_account: Optional[str] = None) -> bool:
-    """Updates balance and logs transaction for Deposit/Withdrawal."""
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    
-    try:
-        current_balance = get_account_info(account_number)['balance']
-        
-        if type == 'Deposit':
-            new_balance = current_balance + amount
-        elif type == 'Withdrawal':
-            if current_balance < amount:
-                return False # Insufficient Funds
-            new_balance = current_balance - amount
-        else:
-            raise ValueError("Invalid transaction type for update_balance_and_log")
-
-        # 1. Update Balance
-        cursor.execute(
-            "UPDATE accounts SET balance = ? WHERE account_number = ?", 
-            (new_balance, account_number)
-        )
-        
-        # 2. Log Transaction
-        _log_transaction(cursor, account_number, type, amount, related_account)
-        
-        conn.commit()
-        return True
-    except TypeError:
-        # Account not found
-        return False
-    except Exception as e:
-        print(f"Transaction Error: {e}")
-        conn.rollback()
-        return False
-    finally:
-        conn.close()
-
-def transfer_money(sender_acc: str, receiver_acc: str, amount: float) -> str:
-    """Handles the transfer of money between two accounts."""
-    if sender_acc == receiver_acc:
-        return "Cannot transfer to the same account."
-        
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    
-    try:
-        sender_info = get_account_info(sender_acc)
-        receiver_info = get_account_info(receiver_acc)
-        
-        if not sender_info:
-            return "Sender account not found."
-        if not receiver_info:
-            return "Receiver account not found."
-        if sender_info['balance'] < amount:
-            return "Insufficient funds."
-        
-        # 1. Deduct from sender
-        new_sender_balance = sender_info['balance'] - amount
-        cursor.execute(
-            "UPDATE accounts SET balance = ? WHERE account_number = ?", 
-            (new_sender_balance, sender_acc)
-        )
-        _log_transaction(cursor, sender_acc, 'Transfer_Out', -amount, receiver_acc) # Log transfer out
-        
-        # 2. Add to receiver
-        new_receiver_balance = receiver_info['balance'] + amount
-        cursor.execute(
-            "UPDATE accounts SET balance = ? WHERE account_number = ?", 
-            (new_receiver_balance, receiver_acc)
-        )
-        _log_transaction(cursor, receiver_acc, 'Transfer_In', amount, sender_acc) # Log transfer in
-        
-        conn.commit()
-        return "Success"
-        
-    except Exception as e:
-        print(f"Transfer Error: {e}")
-        conn.rollback()
-        return "A system error occurred during transfer."
-    finally:
-        conn.close()
-
-def get_transaction_history(account_number: str) -> List[Dict]:
-    """Retrieves the transaction history for a given account."""
+# CRITICAL CHANGE: Updated to select the new operator_id column
+def get_transaction_history(account_number):
+    """Retrieves all transaction history for an account."""
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT type, amount, timestamp, related_account FROM transactions WHERE account_number = ? ORDER BY timestamp DESC", 
+        "SELECT type, amount, timestamp, operator_id FROM transactions WHERE account_number = ? ORDER BY timestamp DESC", 
         (account_number,)
     )
-    history = []
-    for row in cursor.fetchall():
-        history.append({
-            'type': row[0],
-            'amount': row[1],
-            'timestamp': row[2],
-            'related_account': row[3]
-        })
+    history = cursor.fetchall()
     conn.close()
-    return history
+    
+    # Map the results to a list of dictionaries
+    return [{
+        'type': row[0], 
+        'amount': row[1], 
+        'timestamp': row[2],
+        'operator_id': row[3] # <-- New field
+    } for row in history]
 
-def get_all_accounts_info() -> List[Dict]:
-    """(Admin function) Retrieves all accounts."""
+def get_all_accounts_info():
+    """Retrieves account number, full name, and balance for all accounts."""
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
-    cursor.execute(
-        "SELECT account_number, first_name, second_name, balance FROM accounts"
-    )
-    accounts = []
-    for row in cursor.fetchall():
-        accounts.append({
-            'account_number': row[0],
-            'full_name': f"{row[1]} {row[2]}",
-            'balance': row[3]
-        })
+    cursor.execute("SELECT account_number, full_name, balance FROM accounts ORDER BY account_number ASC")
+    accounts = cursor.fetchall()
     conn.close()
-    return accounts
+    
+    return [{
+        'account_number': row[0],
+        'full_name': row[1],
+        'balance': row[2]
+    } for row in accounts]
 
-# Initialize the database when the script is imported/run
-init_db()
+if __name__ == '__main__':
+    # Initial setup run when executing this file directly
+    setup()
+    print("Database setup complete.")
